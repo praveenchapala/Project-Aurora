@@ -1,6 +1,10 @@
 
 package com.projectaurora.backend.security;
 
+import java.util.List;
+
+import jakarta.servlet.DispatcherType;
+
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -10,14 +14,19 @@ import org.springframework.security.authentication.AuthenticationProvider;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
-import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
-import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
+import lombok.extern.slf4j.Slf4j;
+
+@Slf4j
 @Configuration
 public class SecurityConfig {
 
@@ -37,28 +46,66 @@ public class SecurityConfig {
             throws Exception {
 
         http
-                // Disable CSRF because this is a stateless REST API
+                // CORS configuration
+                .cors(cors ->
+                        cors.configurationSource(corsConfigurationSource()))
+
+                // Disable CSRF for stateless REST APIs
                 .csrf(AbstractHttpConfigurer::disable)
 
-                // JWT authentication does not use server-side sessions
+                // JWT-based stateless authentication
                 .sessionManagement(session ->
                         session.sessionCreationPolicy(
                                 SessionCreationPolicy.STATELESS))
 
-                // Return 401 when authentication is required but missing
+                // Authentication and authorization error handling
                 .exceptionHandling(exception -> exception
-                        .authenticationEntryPoint(
-                                new HttpStatusEntryPoint(
-                                        HttpStatus.UNAUTHORIZED)))
+
+                        .authenticationEntryPoint((request, response, authException) -> {
+                            log.error(
+                                    "AUTHENTICATION FAILURE: URI={}, reason={}",
+                                    request.getRequestURI(),
+                                    authException.getMessage());
+
+                            response.sendError(
+                                    HttpStatus.UNAUTHORIZED.value(),
+                                    "Authentication required");
+                        })
+
+                        .accessDeniedHandler((request, response, accessDeniedException) -> {
+                            log.warn(
+                                    "ACCESS DENIED: URI={}, reason={}",
+                                    request.getRequestURI(),
+                                    accessDeniedException.getMessage());
+
+                            response.sendError(
+                                    HttpStatus.FORBIDDEN.value(),
+                                    "You do not have permission to access this resource");
+                        })
+                )
 
                 // Authorization rules
                 .authorizeHttpRequests(authorize -> authorize
 
-                        // Public authentication endpoints
-                        .requestMatchers("/auth/**")
+                        // Allow Spring Boot error dispatches
+                        .dispatcherTypeMatchers(DispatcherType.ERROR)
                         .permitAll()
 
-                        // Existing role-based test endpoints
+                        // Public health endpoint
+                        .requestMatchers("/actuator/health")
+                        .permitAll()
+
+                        // Public authentication endpoints
+                        .requestMatchers(
+                                "/auth/**",
+                                "/api/auth/**")
+                        .permitAll()
+
+                        // Admin management endpoints
+                        .requestMatchers("/api/admin/**")
+                        .hasRole("ADMIN")
+
+                        // Role-based test endpoints
                         .requestMatchers("/api/test/student")
                         .hasRole("STUDENT")
 
@@ -75,34 +122,31 @@ public class SecurityConfig {
                                 "/api/courses/")
                         .hasRole("INSTRUCTOR")
 
-                        // Instructor's own courses: INSTRUCTOR only
+                        // Instructor's own courses
                         .requestMatchers(
                                 HttpMethod.GET,
                                 "/api/courses/mine")
                         .hasRole("INSTRUCTOR")
 
                         // Enroll in a course: STUDENT only
-                        // Must appear before the general course GET rule
                         .requestMatchers(
                                 HttpMethod.POST,
                                 "/api/courses/*/enroll")
                         .hasRole("STUDENT")
 
-                        // Get the authenticated student's enrollments
+                        // Get authenticated student's enrollments
                         .requestMatchers(
                                 HttpMethod.GET,
                                 "/api/enrollments/me")
                         .hasRole("STUDENT")
 
                         // Check enrollment status: STUDENT only
-                        // Must appear before /api/courses/**
                         .requestMatchers(
                                 HttpMethod.GET,
                                 "/api/courses/*/enrollment")
                         .hasRole("STUDENT")
 
-                        // Browse courses and view individual courses
-                        // Any authenticated user
+                        // Browse courses and view course details
                         .requestMatchers(
                                 HttpMethod.GET,
                                 "/api/courses",
@@ -122,7 +166,7 @@ public class SecurityConfig {
                                 "/api/courses/*/publish")
                         .hasAnyRole("INSTRUCTOR", "ADMIN")
 
-                        // Everything else requires authentication
+                        // All remaining requests require authentication
                         .anyRequest()
                         .authenticated()
                 )
@@ -130,7 +174,7 @@ public class SecurityConfig {
                 // Authentication provider
                 .authenticationProvider(authenticationProvider())
 
-                // JWT authentication filter
+                // JWT filter
                 .addFilterBefore(
                         jwtAuthenticationFilter,
                         UsernamePasswordAuthenticationFilter.class);
@@ -138,11 +182,52 @@ public class SecurityConfig {
         return http.build();
     }
 
+    /**
+     * CORS configuration for React frontend.
+     */
+    @Bean
+    public CorsConfigurationSource corsConfigurationSource() {
+
+        CorsConfiguration configuration = new CorsConfiguration();
+
+        configuration.setAllowedOrigins(
+                List.of("http://localhost:5173"));
+
+        configuration.setAllowedMethods(
+                List.of(
+                        "GET",
+                        "POST",
+                        "PUT",
+                        "PATCH",
+                        "DELETE",
+                        "OPTIONS"));
+
+        configuration.setAllowedHeaders(
+                List.of(
+                        "Authorization",
+                        "Content-Type"));
+
+        configuration.setAllowCredentials(false);
+
+        UrlBasedCorsConfigurationSource source =
+                new UrlBasedCorsConfigurationSource();
+
+        source.registerCorsConfiguration("/**", configuration);
+
+        return source;
+    }
+
+    /**
+     * BCrypt password encoder.
+     */
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();
     }
 
+    /**
+     * DAO authentication provider.
+     */
     @Bean
     public AuthenticationProvider authenticationProvider() {
 
@@ -154,6 +239,9 @@ public class SecurityConfig {
         return provider;
     }
 
+    /**
+     * Authentication manager.
+     */
     @Bean
     public AuthenticationManager authenticationManager(
             AuthenticationConfiguration configuration)
