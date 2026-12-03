@@ -3,7 +3,11 @@ package com.projectaurora.backend.service.enrollment;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Objects;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,11 +30,14 @@ import lombok.RequiredArgsConstructor;
 @Transactional(readOnly = true)
 public class EnrollmentServiceImpl implements EnrollmentService {
 
+    private static final String ENROLLMENT_CONSTRAINT =
+            "uq_enrollments_student_course";
+
     private final EnrollmentRepository enrollmentRepository;
     private final CourseRepository courseRepository;
 
     /**
-     * Enroll a student in a published course.
+     * Enroll an authenticated student in a published course.
      */
     @Override
     @Transactional
@@ -43,20 +50,27 @@ public class EnrollmentServiceImpl implements EnrollmentService {
             );
         }
 
-        // Find course
+        // Validate course ID
+        if (courseId == null || courseId <= 0) {
+            throw new IllegalArgumentException(
+                    "Valid course ID is required"
+            );
+        }
+
+        // Retrieve course
         Course course = courseRepository.findById(courseId)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Course not found with id: " + courseId
                 ));
 
-        // Enrollment is allowed only for published courses
+        // Check course publication status
         if (!Boolean.TRUE.equals(course.getPublished())) {
             throw new CourseNotPublishedException(
                     "Enrollment is allowed only for published courses"
             );
         }
 
-        // Prevent duplicate enrollment
+        // Check existing enrollment
         boolean alreadyEnrolled =
                 enrollmentRepository.existsByStudentIdAndCourseId(
                         student.getId(),
@@ -77,7 +91,9 @@ public class EnrollmentServiceImpl implements EnrollmentService {
                 .status(EnrollmentStatus.ACTIVE)
                 .build();
 
+        // Save enrollment and handle concurrent duplicate requests
         try {
+
             Enrollment savedEnrollment =
                     enrollmentRepository.saveAndFlush(enrollment);
 
@@ -85,14 +101,12 @@ public class EnrollmentServiceImpl implements EnrollmentService {
 
         } catch (DataIntegrityViolationException exception) {
 
-            // Handle concurrent duplicate enrollment attempts
             if (isDuplicateEnrollmentConstraint(exception)) {
                 throw new DuplicateEnrollmentException(
                         "You are already enrolled in this course"
                 );
             }
 
-            // Re-throw unrelated database errors
             throw exception;
         }
     }
@@ -101,9 +115,28 @@ public class EnrollmentServiceImpl implements EnrollmentService {
      * Retrieve all enrollments belonging to a student.
      */
     @Override
+    @Transactional(readOnly = true)
     public List<EnrollmentResponse> getMyEnrollments(Long studentId) {
 
+        validateId(studentId, "Student");
+
         return enrollmentRepository.findAllByStudentId(studentId)
+                .stream()
+                .map(this::mapToResponse)
+                .toList();
+    }
+
+    /**
+     * Retrieve all enrollments belonging to an instructor's courses.
+     */
+    @Override
+    @Transactional(readOnly = true)
+    public List<EnrollmentResponse> getInstructorEnrollments(
+            Long instructorId) {
+
+        validateId(instructorId, "Instructor");
+
+        return enrollmentRepository.findAllByInstructorId(instructorId)
                 .stream()
                 .map(this::mapToResponse)
                 .toList();
@@ -113,9 +146,13 @@ public class EnrollmentServiceImpl implements EnrollmentService {
      * Check whether a student is enrolled in a course.
      */
     @Override
+    @Transactional(readOnly = true)
     public boolean isEnrolled(Long courseId, Long studentId) {
 
-        // Verify that the course exists
+        validateId(courseId, "Course");
+        validateId(studentId, "Student");
+
+        // Verify course existence
         if (!courseRepository.existsById(courseId)) {
             throw new ResourceNotFoundException(
                     "Course not found with id: " + courseId
@@ -129,20 +166,42 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     }
 
     /**
+     * Validate a database entity ID.
+     */
+    private void validateId(Long id, String entityName) {
+
+        if (id == null || id <= 0) {
+            throw new IllegalArgumentException(
+                    "Valid " + entityName.toLowerCase() + " ID is required"
+            );
+        }
+    }
+
+    /**
      * Convert Enrollment entity into EnrollmentResponse DTO.
      */
     private EnrollmentResponse mapToResponse(Enrollment enrollment) {
 
         Course course = enrollment.getCourse();
+
         User instructor = course.getInstructor();
 
         String instructorName = null;
 
         if (instructor != null) {
-            instructorName = (
-                    instructor.getFirstName() + " " +
-                    instructor.getLastName()
-            ).trim();
+
+            instructorName = Stream.of(
+                            instructor.getFirstName(),
+                            instructor.getLastName()
+                    )
+                    .filter(Objects::nonNull)
+                    .map(String::trim)
+                    .filter(name -> !name.isEmpty())
+                    .collect(Collectors.joining(" "));
+
+            if (instructorName.isEmpty()) {
+                instructorName = null;
+            }
         }
 
         return EnrollmentResponse.builder()
@@ -156,8 +215,8 @@ public class EnrollmentServiceImpl implements EnrollmentService {
     }
 
     /**
-     * Identify whether a database constraint violation was caused
-     * by the enrollment unique constraint.
+     * Identify whether a database constraint violation
+     * was caused by duplicate enrollment.
      */
     private boolean isDuplicateEnrollmentConstraint(
             DataIntegrityViolationException exception) {
@@ -166,15 +225,9 @@ public class EnrollmentServiceImpl implements EnrollmentService {
 
         while (cause != null) {
 
-            if (cause instanceof
-                    org.hibernate.exception.ConstraintViolationException) {
+            if (cause instanceof ConstraintViolationException hibernateException) {
 
-                org.hibernate.exception.ConstraintViolationException
-                        hibernateException =
-                        (org.hibernate.exception.ConstraintViolationException)
-                                cause;
-
-                if ("uq_enrollments_student_course".equals(
+                if (ENROLLMENT_CONSTRAINT.equals(
                         hibernateException.getConstraintName())) {
                     return true;
                 }
@@ -183,7 +236,7 @@ public class EnrollmentServiceImpl implements EnrollmentService {
             String message = cause.getMessage();
 
             if (message != null &&
-                    message.contains("uq_enrollments_student_course")) {
+                    message.contains(ENROLLMENT_CONSTRAINT)) {
                 return true;
             }
 

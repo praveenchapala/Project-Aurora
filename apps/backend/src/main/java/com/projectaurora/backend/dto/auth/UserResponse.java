@@ -1,4 +1,7 @@
+
 package com.projectaurora.backend.dto.auth;
+
+import java.util.Set;
 
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -29,4 +32,5 @@ public class UserResponse {
 
     private Boolean emailVerified;
 
+    private Set<String> roles;
 }

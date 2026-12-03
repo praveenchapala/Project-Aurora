@@ -8,6 +8,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import com.projectaurora.backend.entity.Course;
 
 public interface CourseRepository extends JpaRepository<Course, Long> {
+    long countByPublishedTrue();
 
     // Find all published courses with pagination
     Page<Course> findByPublishedTrue(Pageable pageable);
